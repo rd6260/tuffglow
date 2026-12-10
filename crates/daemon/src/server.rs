@@ -1,6 +1,6 @@
 //! The unix socket server: one thread per connection.
 
-use crate::daemon::{Daemon, log};
+use crate::daemon::{ConnectionId, Daemon, log};
 use std::fs;
 use std::io::{self, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -29,6 +29,7 @@ pub fn bind(path: &Path, mode: u32) -> io::Result<UnixListener> {
 }
 
 pub fn serve(listener: UnixListener, daemon: Arc<Daemon>) -> io::Result<()> {
+    let mut next_id: ConnectionId = 0;
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
@@ -38,8 +39,12 @@ pub fn serve(listener: UnixListener, daemon: Arc<Daemon>) -> io::Result<()> {
             }
         };
         let daemon = daemon.clone();
+        next_id += 1;
+        let id = next_id;
         std::thread::spawn(move || {
-            if let Err(err) = handle(stream, &daemon) {
+            let result = handle(id, stream, &daemon);
+            daemon.disconnected(id);
+            if let Err(err) = result {
                 // Clients going away mid-write are routine.
                 if !matches!(
                     err.kind(),
@@ -53,7 +58,7 @@ pub fn serve(listener: UnixListener, daemon: Arc<Daemon>) -> io::Result<()> {
     Ok(())
 }
 
-fn handle(stream: UnixStream, daemon: &Daemon) -> io::Result<()> {
+fn handle(id: ConnectionId, stream: UnixStream, daemon: &Daemon) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     while let Some(line) = protocol::read_line(&mut reader)? {
@@ -75,7 +80,7 @@ fn handle(stream: UnixStream, daemon: &Daemon) -> io::Result<()> {
             }
             return Ok(());
         }
-        let reply = match daemon.handle(request) {
+        let reply = match daemon.handle(id, request) {
             Ok(status) => Message::Status(status),
             Err(err) => Message::Error {
                 message: err.to_string(),

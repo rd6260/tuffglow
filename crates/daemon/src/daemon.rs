@@ -1,25 +1,31 @@
-//! Daemon state: the hardware, what was last applied to it, and the clients
-//! subscribed to changes.
+//! Daemon state: the hardware, what was last applied to it, ambient mode, and
+//! the clients subscribed to changes.
 
 use crate::hardware::Keyboard;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
-use tuffglow_core::protocol::{Request, Status};
-use tuffglow_core::{Lighting, PowerStates, State};
+use tuffglow_core::protocol::{AmbientStatus, Request, Status};
+use tuffglow_core::{Ambient, Brightness, Effect, Lighting, PowerStates, Speed, State};
 
 /// Updates a slow subscriber may fall behind before it is dropped.
 const SUBSCRIBER_BACKLOG: usize = 64;
+
+/// Identifies a client connection, so the daemon knows which one is the
+/// ambient helper.
+pub type ConnectionId = u64;
 
 /// What is kept on disk. Brightness is not: the hardware reports it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Saved {
     lighting: Lighting,
     power: PowerStates,
+    #[serde(default)]
+    ambient: Ambient,
 }
 
 pub struct Daemon {
@@ -32,6 +38,9 @@ pub struct Daemon {
 
 struct Inner {
     state: State,
+    ambient: AmbientStatus,
+    /// The connection of the running ambient helper.
+    helper: Option<ConnectionId>,
     subscribers: Vec<SyncSender<Status>>,
 }
 
@@ -56,7 +65,8 @@ impl Daemon {
         let saved = saved.unwrap_or_default();
 
         // On later starts the firmware already holds these settings, so they
-        // are applied without saving them again.
+        // are applied without saving them again. In ambient mode the helper
+        // takes over once it connects.
         keyboard.set_lighting(&saved.lighting, first_start)?;
         if first_start && power_control {
             keyboard.set_power(&saved.power, true)?;
@@ -65,42 +75,54 @@ impl Daemon {
             log::warn("not running as root: power states can't be changed");
         }
 
-        let state = State {
-            lighting: saved.lighting,
-            power: saved.power,
-            brightness: keyboard.brightness()?,
-        };
         let daemon = Daemon {
             keyboard,
             state_file,
             model,
             power_control,
             inner: Mutex::new(Inner {
-                state,
+                state: State {
+                    lighting: saved.lighting,
+                    power: saved.power,
+                    brightness: Default::default(),
+                },
+                ambient: AmbientStatus {
+                    settings: saved.ambient,
+                    ..AmbientStatus::default()
+                },
+                helper: None,
                 subscribers: Vec::new(),
             }),
         };
+        let brightness = daemon.keyboard.brightness()?;
+        let mut inner = daemon.lock();
+        inner.state.brightness = brightness;
         if first_start {
-            daemon.save(&state)?;
+            daemon.save(&inner)?;
         }
+        drop(inner);
         Ok(daemon)
     }
 
-    pub fn handle(&self, request: Request) -> io::Result<Status> {
-        let mut inner = self.lock();
-        let mut state = inner.state;
-        match request {
-            Request::Status | Request::Subscribe => return Ok(self.status_of(state)),
+    pub fn handle(&self, connection: ConnectionId, request: Request) -> io::Result<Status> {
+        self.change(|inner| match request {
+            Request::Status | Request::Subscribe => Ok(()),
             Request::SetLighting { lighting, preview } => {
                 self.keyboard.set_lighting(&lighting, !preview)?;
-                state.lighting = lighting;
-                if !preview {
-                    self.save(&state)?;
+                inner.state.lighting = lighting;
+                // Choosing a lighting setting ends ambient mode.
+                let was_ambient = inner.ambient.settings.enabled;
+                inner.ambient.settings.enabled = false;
+                inner.ambient.color = None;
+                if !preview || was_ambient {
+                    self.save(inner)?;
                 }
+                Ok(())
             }
             Request::SetBrightness { brightness } => {
                 self.keyboard.set_brightness(brightness)?;
-                state.brightness = brightness;
+                inner.state.brightness = brightness;
+                Ok(())
             }
             Request::SetPower { power } => {
                 if !self.power_control {
@@ -110,18 +132,76 @@ impl Daemon {
                     ));
                 }
                 self.keyboard.set_power(&power, true)?;
-                state.power = power;
-                self.save(&state)?;
+                inner.state.power = power;
+                self.save(inner)
             }
-        }
-        Ok(self.update(&mut inner, state))
+            Request::SetAmbient { enabled, monitor } => {
+                let was_enabled = inner.ambient.settings.enabled;
+                if was_enabled && !enabled {
+                    // Back to the lighting the firmware has saved.
+                    self.keyboard.set_lighting(&inner.state.lighting, false)?;
+                    inner.ambient.color = None;
+                }
+                inner.ambient.settings.enabled = enabled;
+                if monitor.is_some() {
+                    inner.ambient.settings.monitor = monitor;
+                }
+                self.save(inner)
+            }
+            Request::AmbientHelper { monitors } => {
+                if inner.helper.is_some_and(|helper| helper != connection) {
+                    log::warn("a second ambient helper connected; it replaces the first");
+                }
+                inner.helper = Some(connection);
+                inner.ambient.helper_running = true;
+                inner.ambient.monitors = monitors;
+                Ok(())
+            }
+            Request::AmbientColor { color } => {
+                if inner.helper != Some(connection) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "only the ambient helper sends ambient colors",
+                    ));
+                }
+                if !inner.ambient.settings.enabled {
+                    return Err(io::Error::other("ambient mode is off"));
+                }
+                if inner.state.brightness == Brightness::Off {
+                    // The helper pauses itself; this catches a color sent
+                    // just as the lights went off.
+                    return Err(io::Error::other("the keyboard backlight is off"));
+                }
+                let lighting = Lighting {
+                    effect: Effect::Static,
+                    color,
+                    speed: Speed::Medium,
+                };
+                // Never saved: this changes many times a second.
+                self.keyboard.set_lighting(&lighting, false)?;
+                inner.ambient.color = Some(color);
+                Ok(())
+            }
+        })
+    }
+
+    /// Forgets a connection that closed.
+    pub fn disconnected(&self, connection: ConnectionId) {
+        let _ = self.change(|inner| {
+            if inner.helper == Some(connection) {
+                inner.helper = None;
+                inner.ambient.helper_running = false;
+                inner.ambient.color = None;
+            }
+            Ok(())
+        });
     }
 
     /// Registers a subscriber. Its first update is the current status.
     pub fn subscribe(&self) -> Receiver<Status> {
         let (sender, receiver) = mpsc::sync_channel(SUBSCRIBER_BACKLOG);
         let mut inner = self.lock();
-        let _ = sender.try_send(self.status_of(inner.state));
+        let _ = sender.try_send(self.status_of(&inner));
         inner.subscribers.push(sender);
         receiver
     }
@@ -131,44 +211,40 @@ impl Daemon {
         let mut watcher = self.keyboard.brightness_watcher();
         loop {
             watcher.wait(Duration::from_secs(1));
-            let brightness = match self.keyboard.brightness() {
-                Ok(brightness) => brightness,
+            match self.keyboard.brightness() {
+                Ok(brightness) => {
+                    let _ = self.change(|inner| {
+                        inner.state.brightness = brightness;
+                        Ok(())
+                    });
+                }
                 Err(err) => {
                     log::warn(format!("reading brightness: {err}"));
                     std::thread::sleep(Duration::from_secs(5));
-                    continue;
                 }
-            };
-            let mut inner = self.lock();
-            if inner.state.brightness != brightness {
-                let state = State {
-                    brightness,
-                    ..inner.state
-                };
-                self.update(&mut inner, state);
             }
         }
     }
 
-    fn update(&self, inner: &mut Inner, state: State) -> Status {
-        let changed = inner.state != state;
-        inner.state = state;
-        let status = self.status_of(state);
-        if changed {
+    /// Runs `apply` on the state and tells subscribers if the status changed.
+    fn change(&self, apply: impl FnOnce(&mut Inner) -> io::Result<()>) -> io::Result<Status> {
+        let mut inner = self.lock();
+        let before = self.status_of(&inner);
+        apply(&mut inner)?;
+        let after = self.status_of(&inner);
+        if after != before {
             inner
                 .subscribers
-                .retain(|sender| match sender.try_send(status.clone()) {
-                    Ok(()) => true,
-                    Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
-                });
+                .retain(|sender| sender.try_send(after.clone()).is_ok());
         }
-        status
+        Ok(after)
     }
 
-    fn save(&self, state: &State) -> io::Result<()> {
+    fn save(&self, inner: &Inner) -> io::Result<()> {
         let saved = Saved {
-            lighting: state.lighting,
-            power: state.power,
+            lighting: inner.state.lighting,
+            power: inner.state.power,
+            ambient: inner.ambient.settings.clone(),
         };
         if let Some(dir) = self.state_file.parent() {
             fs::create_dir_all(dir)?;
@@ -178,18 +254,19 @@ impl Daemon {
         fs::rename(&temp, &self.state_file)
     }
 
-    fn status_of(&self, state: State) -> Status {
+    fn status_of(&self, inner: &Inner) -> Status {
         Status {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             model: self.model.clone(),
             power_control: self.power_control,
-            state,
+            state: inner.state,
+            ambient: inner.ambient.clone(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // A panic while holding the lock leaves the state consistent: every
-        // write replaces it whole.
+        // change is applied after the hardware accepted it.
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
@@ -204,3 +281,131 @@ pub mod log {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tuffglow_core::{Monitor, Rgb};
+
+    struct Fixture {
+        dir: PathBuf,
+        daemon: Daemon,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Fixture {
+            let dir = std::env::temp_dir().join(format!("tuffglowd-test-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("led")).unwrap();
+            for file in ["kbd_rgb_mode", "kbd_rgb_state"] {
+                fs::write(dir.join("led").join(file), "").unwrap();
+            }
+            fs::write(dir.join("led/brightness"), "2\n").unwrap();
+            let keyboard = Keyboard::open(&dir.join("led")).unwrap();
+            let daemon = Daemon::start(keyboard, dir.join("state.json"), "Test".into()).unwrap();
+            Fixture { dir, daemon }
+        }
+
+        fn mode(&self) -> String {
+            fs::read_to_string(self.dir.join("led/kbd_rgb_mode")).unwrap()
+        }
+
+        fn saved(&self) -> Saved {
+            serde_json::from_str(&fs::read_to_string(self.dir.join("state.json")).unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const HELPER: ConnectionId = 7;
+    const OTHER: ConnectionId = 8;
+
+    fn monitors() -> Vec<Monitor> {
+        vec![
+            Monitor { name: "eDP-1".into(), model: String::new() },
+            Monitor { name: "HDMI-A-1".into(), model: "LG".into() },
+        ]
+    }
+
+    #[test]
+    fn ambient_colors_need_the_helper_and_ambient_mode() {
+        let f = Fixture::new("colors");
+        let color = Request::AmbientColor { color: Rgb::new(1, 2, 3) };
+
+        f.daemon.handle(HELPER, Request::AmbientHelper { monitors: monitors() }).unwrap();
+        assert!(f.daemon.handle(HELPER, color.clone()).is_err(), "ambient mode is off");
+
+        let status = f
+            .daemon
+            .handle(OTHER, Request::SetAmbient { enabled: true, monitor: Some("HDMI-A-1".into()) })
+            .unwrap();
+        assert!(status.ambient.helper_running);
+        assert_eq!(status.ambient.monitors, monitors());
+        assert!(f.daemon.handle(OTHER, color.clone()).is_err(), "not the helper");
+
+        let status = f.daemon.handle(HELPER, color).unwrap();
+        assert_eq!(status.ambient.color, Some(Rgb::new(1, 2, 3)));
+        assert_eq!(f.mode(), "0 0 1 2 3 1", "applied without saving");
+        assert!(f.saved().ambient.enabled);
+        assert_eq!(f.saved().ambient.monitor.as_deref(), Some("HDMI-A-1"));
+    }
+
+    #[test]
+    fn no_ambient_colors_while_the_lights_are_off() {
+        let f = Fixture::new("dark");
+        f.daemon.handle(HELPER, Request::AmbientHelper { monitors: monitors() }).unwrap();
+        f.daemon.handle(OTHER, Request::SetAmbient { enabled: true, monitor: None }).unwrap();
+        f.daemon.handle(OTHER, Request::SetBrightness { brightness: Brightness::Off }).unwrap();
+        let before = f.mode();
+        let refused = f.daemon.handle(HELPER, Request::AmbientColor { color: Rgb::new(9, 9, 9) });
+        assert!(refused.unwrap_err().to_string().contains("backlight is off"));
+        assert_eq!(f.mode(), before, "nothing written");
+
+        f.daemon.handle(OTHER, Request::SetBrightness { brightness: Brightness::Low }).unwrap();
+        f.daemon.handle(HELPER, Request::AmbientColor { color: Rgb::new(9, 9, 9) }).unwrap();
+        assert_eq!(f.mode(), "0 0 9 9 9 1");
+    }
+
+    #[test]
+    fn leaving_ambient_mode_restores_the_lighting() {
+        let f = Fixture::new("restore");
+        let red = Lighting::default();
+        f.daemon.handle(HELPER, Request::AmbientHelper { monitors: monitors() }).unwrap();
+        f.daemon.handle(OTHER, Request::SetAmbient { enabled: true, monitor: None }).unwrap();
+        f.daemon.handle(HELPER, Request::AmbientColor { color: Rgb::new(0, 0, 255) }).unwrap();
+
+        let status = f.daemon.handle(OTHER, Request::SetAmbient { enabled: false, monitor: None }).unwrap();
+        assert_eq!(f.mode(), "0 0 255 0 0 1", "saved lighting reapplied");
+        assert_eq!(status.ambient.color, None);
+        assert_eq!(status.state.lighting, red);
+        assert!(!f.saved().ambient.enabled);
+    }
+
+    #[test]
+    fn choosing_lighting_ends_ambient_mode() {
+        let f = Fixture::new("lighting");
+        f.daemon.handle(OTHER, Request::SetAmbient { enabled: true, monitor: None }).unwrap();
+        let lighting = Lighting { effect: Effect::Breathing, ..Lighting::default() };
+        let status = f.daemon.handle(OTHER, Request::SetLighting { lighting, preview: false }).unwrap();
+        assert!(!status.ambient.settings.enabled);
+        assert!(!f.saved().ambient.enabled);
+    }
+
+    #[test]
+    fn helper_disconnecting_is_noticed() {
+        let f = Fixture::new("disconnect");
+        let updates = f.daemon.subscribe();
+        f.daemon.handle(HELPER, Request::AmbientHelper { monitors: monitors() }).unwrap();
+        f.daemon.disconnected(OTHER);
+        f.daemon.disconnected(HELPER);
+        let statuses: Vec<Status> = updates.try_iter().collect();
+        assert_eq!(statuses.len(), 3, "initial, helper connected, helper gone");
+        assert!(statuses[1].ambient.helper_running);
+        assert!(!statuses[2].ambient.helper_running);
+        // The last known monitors stay, so clients can offer the choice.
+        assert_eq!(statuses[2].ambient.monitors, monitors());
+    }
+}

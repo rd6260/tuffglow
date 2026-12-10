@@ -5,7 +5,7 @@ use crate::keyboard;
 use crate::theme::{Theme, ThemeMode};
 use crate::widgets::{Segmented, card, header, icon, switch};
 use gpui::{
-    AnimationExt, BoxShadow, Context, DispatchPhase, MouseMoveEvent, MouseUpEvent, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    AnimationExt, AnyElement, BoxShadow, Context, DispatchPhase, MouseMoveEvent, MouseUpEvent, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, Bounds, Render, SharedString, Styled, Window, canvas,
     div, hsla, linear_color_stop, linear_gradient, prelude::*, px, relative,
 };
@@ -24,6 +24,7 @@ impl Render for Tuffglow {
         let connected = matches!(self.connection, Connection::Connected);
         let animating = connected
             && !cx.reduce_motion()
+            && !self.ambient.enabled
             && self.lighting.effect != Effect::Static
             && self.brightness != Brightness::Off;
         if animating {
@@ -55,6 +56,14 @@ impl Render for Tuffglow {
 impl Tuffglow {
     /// The color and intensity the keyboard shows right now.
     fn current_frame(&self, cx: &Context<Self>) -> (Hsla, f32) {
+        if self.ambient.enabled {
+            let factor = keyboard::brightness_factor(self.brightness);
+            return match self.status.as_ref().and_then(|status| status.ambient.color) {
+                Some(color) => (keyboard::to_hsla(color), factor),
+                // Waiting for the helper's first color.
+                None => (hsla(0., 0., 0.85, 1.), 0.25 * factor),
+            };
+        }
         let t = if cx.reduce_motion() {
             0.0
         } else {
@@ -229,6 +238,13 @@ impl Tuffglow {
         if lighting.effect.uses_speed() {
             summary.push_str(&format!(" · {}", lighting.speed.label()));
         }
+        if self.ambient.enabled {
+            let ambient = self.status.as_ref().map(|status| &status.ambient);
+            summary = match ambient.and_then(|a| a.color.filter(|_| a.helper_running)) {
+                Some(color) => format!("Ambient · {}", color.to_hex().to_uppercase()),
+                None => "Ambient · waiting for the helper".to_owned(),
+            };
+        }
         if self.brightness == Brightness::Off {
             summary = "Lights off".to_owned();
         }
@@ -324,75 +340,169 @@ impl Tuffglow {
 
     fn render_effects(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let (frame_color, intensity) = self.current_frame(cx);
+        let ambient = self.ambient.enabled;
+        let tiles = Effect::ALL.into_iter().map(|effect| {
+            let selected = !ambient && effect == self.lighting.effect;
+            let swatch = if selected {
+                live_swatch(frame_color, intensity).into_any_element()
+            } else {
+                effect_icon(effect, &self.lighting).into_any_element()
+            };
+            effect_tile(theme, format!("effect-{effect}"), selected, swatch)
+                .id(("effect", effect.mode_id() as usize))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.ambient.enabled || this.lighting.effect != effect {
+                        this.set_effect(effect, cx);
+                    }
+                }))
+                .child(tile_text(theme, selected, effect.label(), effect.description()))
+        });
+
+        let following = self
+            .status
+            .as_ref()
+            .filter(|status| ambient && status.ambient.helper_running)
+            .and_then(|status| self.ambient.resolve(&status.ambient.monitors))
+            .map(|monitor| {
+                if self.brightness == Brightness::Off {
+                    "Paused, lights off".to_owned()
+                } else {
+                    format!("Following {}", monitor.label())
+                }
+            });
+        let ambient_swatch = if ambient {
+            live_swatch(frame_color, intensity).into_any_element()
+        } else {
+            ambient_icon().into_any_element()
+        };
+        let ambient_tile = effect_tile(theme, "effect-ambient".to_owned(), ambient, ambient_swatch)
+            .id("effect-ambient")
+            .col_span_full()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.ambient.enabled {
+                    this.start_ambient(cx);
+                }
+            }))
+            .child(div().flex_1().child(tile_text(theme, ambient, "Ambient", "Follows your screen")))
+            .children(following.map(|text| {
+                div().flex_none().text_xs().text_color(theme.text_faint).child(text)
+            }));
+
         card(theme)
             .child(header(theme, "Effect", None))
-            .child(
+            .child(div().grid().grid_cols(2).gap_3().children(tiles).child(ambient_tile))
+            .child(if ambient {
+                self.render_ambient_options(theme, cx).into_any_element()
+            } else {
+                self.render_speed(theme, cx).into_any_element()
+            })
+    }
+
+    /// The monitor to follow, when there is a choice, and whether the helper runs.
+    fn render_ambient_options(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let monitors = self.monitors();
+        let helper_running = self
+            .status
+            .as_ref()
+            .is_some_and(|status| status.ambient.helper_running);
+        let starting = self
+            .ambient_since
+            .is_some_and(|since| since.elapsed() < crate::app::HELPER_GRACE);
+
+        let helper = (!helper_running).then(|| {
+            if starting {
+                div()
+                    .text_xs()
+                    .text_color(theme.text_faint)
+                    .child("Starting the ambient helper…")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(div().size(px(7.)).flex_none().rounded_full().bg(theme.danger))
+                            .child("The ambient helper isn't running"),
+                    )
+                    .child(
+                        div()
+                            .id("start-helper")
+                            .debug_selector(|| "start-helper".into())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .bg(theme.strong)
+                            .text_color(theme.on_strong)
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(|this, _, _, cx| this.restart_helper(cx)))
+                            .child("Start helper"),
+                    )
+                    .into_any_element()
+            }
+        });
+
+        // Only offered when there's more than one monitor to choose from.
+        let picker = (monitors.len() > 1).then(|| {
+            let selected = self
+                .ambient
+                .resolve(monitors)
+                .and_then(|current| monitors.iter().position(|m| m.name == current.name))
+                .unwrap_or(0);
+            let names: Vec<String> = monitors.iter().map(|m| m.name.clone()).collect();
             div()
-                .grid()
-                .grid_cols(2)
+                .flex()
+                .flex_col()
                 .gap_3()
-                .children(Effect::ALL.into_iter().map(|effect| {
-                    let selected = effect == self.lighting.effect;
-                    let swatch = if selected {
-                        live_swatch(frame_color, intensity).into_any_element()
-                    } else {
-                        effect_icon(effect, &self.lighting).into_any_element()
-                    };
-                    div()
-                        .id(("effect", effect.mode_id() as usize))
-                        .debug_selector(|| format!("effect-{effect}"))
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .p_3()
-                        .rounded_xl()
-                        .border_1()
-                        .when(selected, |this| {
-                            this.bg(theme.inset).border_color(theme.strong.opacity(0.85))
-                        })
-                        .when(!selected, |this| {
-                            this.border_color(theme.border)
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme.hover).border_color(theme.border_strong))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.lighting.effect != effect {
-                                this.set_effect(effect, cx);
-                            }
-                        }))
-                        .child(swatch)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .font_weight(if selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .child(effect.label()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.text_muted)
-                                        .truncate()
-                                        .child(effect.description()),
-                                ),
-                        )
-                })),
-            )
-            .child(self.render_speed(theme, cx))
+                .child(subheader(theme, "Screen", None))
+                .child(
+                    Segmented::new(
+                        "monitor",
+                        monitors.iter().map(|m| m.label().into()).collect(),
+                        selected,
+                    )
+                    .on_select(cx.listener(move |this, index: &usize, _, cx| {
+                        this.follow_monitor(names[*index].clone(), cx)
+                    }))
+                    .render(theme),
+                )
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pt_1()
+            .children(picker)
+            .children(helper)
     }
 
     fn render_color(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = self.lighting.effect.uses_color();
-        let note = (!enabled).then(|| {
-            SharedString::from(format!("Not used by {}", self.lighting.effect.label()))
-        });
+        let enabled = self.color_enabled();
+        let note = if self.ambient.enabled {
+            Some(SharedString::from("Controlled by Ambient"))
+        } else {
+            (!enabled).then(|| {
+                SharedString::from(format!("Not used by {}", self.lighting.effect.label()))
+            })
+        };
         let (h, s, v) = self.hsv;
         let hue_color = hsla(h / 360.0, 1.0, 0.5, 1.0);
         let color = keyboard::to_hsla(self.lighting.color);
@@ -404,7 +514,7 @@ impl Tuffglow {
             .id("saturation-value")
             .debug_selector(|| "saturation-value".into())
             .relative()
-            .h(px(136.))
+            .h(px(112.))
             .w_full()
             .rounded_xl()
             .bg(hue_color)
@@ -502,7 +612,7 @@ impl Tuffglow {
                     })
                     .tooltip(Tooltip::view(theme, capitalize(name)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.lighting.effect.uses_color() {
+                        if this.color_enabled() {
                             this.set_color(swatch, false, cx);
                         }
                     }))
@@ -601,7 +711,7 @@ impl Tuffglow {
     }
 
     fn render_speed(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = self.lighting.effect.uses_speed();
+        let enabled = self.speed_enabled();
         let note = (!enabled).then(|| {
             SharedString::from(format!("Not used by {}", self.lighting.effect.label()))
         });
@@ -724,6 +834,50 @@ fn logo(theme: &Theme, color: Option<Hsla>) -> impl IntoElement {
     }
 }
 
+/// A selectable effect tile; the caller adds its id, click handler and text.
+fn effect_tile(theme: &Theme, selector: String, selected: bool, swatch: AnyElement) -> Div {
+    div()
+        .debug_selector(|| selector)
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py(px(9.))
+        .rounded_xl()
+        .border_1()
+        .when(selected, |this| this.bg(theme.inset).border_color(theme.strong.opacity(0.85)))
+        .when(!selected, |this| {
+            this.border_color(theme.border)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.hover).border_color(theme.border_strong))
+        })
+        .child(swatch)
+}
+
+fn tile_text(theme: &Theme, selected: bool, title: &'static str, detail: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .child(
+            div()
+                .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .child(title),
+        )
+        .child(div().text_xs().text_color(theme.text_muted).truncate().child(detail))
+}
+
+/// A still picture of ambient mode: the colors of a screen.
+fn ambient_icon() -> impl IntoElement {
+    swatch_frame().child(
+        div().absolute().inset(px(6.)).rounded_md().bg(linear_gradient(
+            135.,
+            linear_color_stop(hsla(0.55, 0.9, 0.55, 1.), 0.),
+            linear_color_stop(hsla(0.85, 0.85, 0.6, 1.), 1.),
+        )),
+    )
+}
+
 /// The selected effect's swatch, animated in step with the keyboard.
 fn live_swatch(color: Hsla, intensity: f32) -> impl IntoElement {
     swatch_frame().child(
@@ -773,7 +927,7 @@ fn swatch_frame() -> Div {
     div()
         .relative()
         .flex_none()
-        .size(px(38.))
+        .size(px(34.))
         .rounded_lg()
         .bg(hsla(240. / 360., 0.08, 0.06, 1.))
         .border_1()

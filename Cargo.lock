@@ -5538,6 +5538,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tuffglow-ambient"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tuffglow-core",
+ "wayland-client",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
 name = "tuffglow-core"
 version = "0.1.0"
 dependencies = [

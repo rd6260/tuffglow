@@ -58,7 +58,7 @@ fn main() {
                 eprintln!("tuffglow-gui: couldn't load the bundled fonts: {err:#}");
             }
 
-            let bounds = Bounds::centered(None, size(px(1000.), px(780.)), cx);
+            let bounds = Bounds::centered(None, size(px(1000.), px(800.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(980.), px(600.))),

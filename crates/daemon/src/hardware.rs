@@ -92,8 +92,10 @@ impl Keyboard {
 
     fn write(&self, attribute: &str, value: &str) -> io::Result<()> {
         let path = self.dir.join(attribute);
+        // Truncating is what `echo value > attribute` does; sysfs ignores it.
         let mut file = OpenOptions::new()
             .write(true)
+            .truncate(true)
             .open(&path)
             .map_err(|err| annotate(err, &path))?;
         file.write_all(value.as_bytes())

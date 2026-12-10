@@ -7,6 +7,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 use tuffglow_core::client::{Client, ClientError};
+use tuffglow_core::helper;
 use tuffglow_core::protocol::{Request, Status};
 
 const RETRY: Duration = Duration::from_millis(1500);
@@ -18,18 +19,38 @@ pub enum Event {
     Error(String),
 }
 
+/// Work for the command thread, done in order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Job {
+    Request(Request),
+    /// Start the ambient helper's user service.
+    StartHelper,
+    /// Stop it, as a backstop: it exits by itself when ambient mode ends.
+    StopHelper,
+}
+
 #[derive(Clone)]
 pub struct Commands {
-    sender: mpsc::Sender<Request>,
+    sender: mpsc::Sender<Job>,
 }
 
 impl Commands {
-    pub fn new(sender: mpsc::Sender<Request>) -> Commands {
+    pub fn new(sender: mpsc::Sender<Job>) -> Commands {
         Commands { sender }
     }
 
     pub fn send(&self, request: Request) {
-        let _ = self.sender.send(request);
+        let _ = self.sender.send(Job::Request(request));
+    }
+
+    /// Queued after earlier requests, so the daemon already has ambient mode
+    /// on when the service checks it.
+    pub fn start_helper(&self) {
+        let _ = self.sender.send(Job::StartHelper);
+    }
+
+    pub fn stop_helper(&self) {
+        let _ = self.sender.send(Job::StopHelper);
     }
 }
 
@@ -81,12 +102,27 @@ fn subscribe_forever(events: async_channel::Sender<Event>) {
     }
 }
 
-fn run_commands(commands: mpsc::Receiver<Request>, events: async_channel::Sender<Event>) {
+fn run_commands(commands: mpsc::Receiver<Job>, events: async_channel::Sender<Event>) {
     let mut client: Option<Client> = None;
     while let Ok(first) = commands.recv() {
         let mut batch = vec![first];
         batch.extend(commands.try_iter());
-        for request in coalesce(batch) {
+        for job in coalesce(batch) {
+            let request = match job {
+                Job::Request(request) => request,
+                Job::StartHelper => {
+                    if let Err(message) = helper::start()
+                        && events.send_blocking(Event::Error(message)).is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                Job::StopHelper => {
+                    let _ = helper::stop();
+                    continue;
+                }
+            };
             let result = match &mut client {
                 Some(connected) => connected.request(&request),
                 None => Client::connect().and_then(|mut connected| {
@@ -113,25 +149,25 @@ fn run_commands(commands: mpsc::Receiver<Request>, events: async_channel::Sender
 
 /// Collapses runs of lighting changes into the last one. If any change in the
 /// run was a commit, the result is committed too.
-fn coalesce(batch: Vec<Request>) -> Vec<Request> {
-    let mut out: Vec<Request> = Vec::with_capacity(batch.len());
-    for request in batch {
+fn coalesce(batch: Vec<Job>) -> Vec<Job> {
+    let mut out: Vec<Job> = Vec::with_capacity(batch.len());
+    for job in batch {
         if let (
-            Some(Request::SetLighting {
+            Some(Job::Request(Request::SetLighting {
                 preview: previous_preview,
                 ..
-            }),
-            Request::SetLighting { lighting, preview },
-        ) = (out.last(), &request)
+            })),
+            Job::Request(Request::SetLighting { lighting, preview }),
+        ) = (out.last(), &job)
         {
             let merged = Request::SetLighting {
                 lighting: *lighting,
                 preview: *previous_preview && *preview,
             };
-            *out.last_mut().expect("checked above") = merged;
+            *out.last_mut().expect("checked above") = Job::Request(merged);
             continue;
         }
-        out.push(request);
+        out.push(job);
     }
     out
 }
@@ -161,20 +197,25 @@ mod tests {
 
     #[test]
     fn coalesces_lighting_runs() {
+        let set = |r, preview| Job::Request(Request::SetLighting { lighting: lighting(r), preview });
         let batch = vec![
-            Request::SetLighting { lighting: lighting(1), preview: true },
-            Request::SetLighting { lighting: lighting(2), preview: false },
-            Request::SetLighting { lighting: lighting(3), preview: true },
-            Request::SetBrightness { brightness: Brightness::Low },
-            Request::SetLighting { lighting: lighting(4), preview: true },
-            Request::SetLighting { lighting: lighting(5), preview: true },
+            set(1, true),
+            set(2, false),
+            set(3, true),
+            Job::Request(Request::SetBrightness { brightness: Brightness::Low }),
+            set(4, true),
+            Job::StartHelper,
+            set(5, true),
+            set(6, true),
         ];
         assert_eq!(
             coalesce(batch),
             vec![
-                Request::SetLighting { lighting: lighting(3), preview: false },
-                Request::SetBrightness { brightness: Brightness::Low },
-                Request::SetLighting { lighting: lighting(5), preview: true },
+                set(3, false),
+                Job::Request(Request::SetBrightness { brightness: Brightness::Low }),
+                set(4, true),
+                Job::StartHelper,
+                set(6, true),
             ]
         );
     }

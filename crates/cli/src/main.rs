@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 use tuffglow_core::client::{Client, ClientError};
 use tuffglow_core::protocol::Status;
-use tuffglow_core::{Brightness, Effect, PowerStates, Rgb, Speed, color};
+use tuffglow_core::{Brightness, Effect, PowerStates, Rgb, Speed, color, helper};
 
 #[derive(Parser)]
 #[command(
@@ -17,7 +17,8 @@ use tuffglow_core::{Brightness, Effect, PowerStates, Rgb, Speed, color};
                   tuffglow effect breathing --color cyan --speed slow\n  \
                   tuffglow color '#ff5500'\n  \
                   tuffglow brightness up\n  \
-                  tuffglow power --sleep off"
+                  tuffglow power --sleep off\n  \
+                  tuffglow ambient on --monitor HDMI-A-1"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -69,8 +70,31 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Follow the most prominent color on screen; shows the ambient status
+    /// without a subcommand
+    Ambient {
+        #[command(subcommand)]
+        action: Option<AmbientAction>,
+    },
     /// List the named colors
     Colors,
+}
+
+#[derive(Subcommand)]
+enum AmbientAction {
+    /// Turn ambient mode on, starting the helper
+    On {
+        /// Connector of the monitor to follow, e.g. HDMI-A-1 (see `ambient monitors`)
+        #[arg(short, long)]
+        monitor: Option<String>,
+    },
+    /// Turn ambient mode off and go back to the saved effect
+    Off,
+    /// List the monitors ambient mode can follow
+    Monitors,
+    /// Exit successfully if ambient mode is on (used by the helper's service)
+    #[command(hide = true)]
+    IsEnabled,
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +146,16 @@ fn run(command: Command) -> Result<(), ClientError> {
             println!("{}{name:<8} {color}", swatch(*color));
         }
         return Ok(());
+    }
+
+    if let Command::Ambient {
+        action: Some(AmbientAction::IsEnabled),
+    } = command
+    {
+        let enabled = Client::connect()
+            .and_then(|mut client| client.status())
+            .is_ok_and(|status| status.ambient.settings.enabled);
+        std::process::exit(if enabled { 0 } else { 1 });
     }
 
     let mut client = Client::connect()?;
@@ -191,14 +225,77 @@ fn run(command: Command) -> Result<(), ClientError> {
             print_power(&client.set_power(power)?.state.power);
         }
         Command::Watch { json } => {
+            let mut last: Option<Status> = None;
             for status in client.subscribe()? {
-                print_status(&status?, json);
-                if !json {
-                    println!();
+                let status = status?;
+                // The ambient color can change many times a second; in the
+                // human-readable output only other changes are shown.
+                let only_ambient_color = last.as_ref().is_some_and(|last| {
+                    last.state == status.state
+                        && last.ambient.settings == status.ambient.settings
+                        && last.ambient.helper_running == status.ambient.helper_running
+                        && last.ambient.monitors == status.ambient.monitors
+                });
+                if json || !only_ambient_color {
+                    print_status(&status, json);
+                    if !json {
+                        println!();
+                    }
                 }
+                last = Some(status);
             }
         }
+        Command::Ambient { action } => ambient(&mut client, action)?,
         Command::Colors => unreachable!("handled before connecting"),
+    }
+    Ok(())
+}
+
+fn ambient(client: &mut Client, action: Option<AmbientAction>) -> Result<(), ClientError> {
+    match action {
+        None => print_status(&client.status()?, false),
+        Some(AmbientAction::On { monitor }) => {
+            let known = client.status()?.ambient.monitors;
+            let monitor = match monitor {
+                // Only check against the list if the helper has reported one.
+                Some(name) if !known.is_empty() => {
+                    let found = known.iter().find(|m| m.name.eq_ignore_ascii_case(&name));
+                    match found {
+                        Some(monitor) => Some(monitor.name.clone()),
+                        None => {
+                            let names: Vec<_> = known.iter().map(|m| m.name.as_str()).collect();
+                            return Err(ClientError::Daemon(format!(
+                                "no monitor called {name}; connected: {}",
+                                names.join(", ")
+                            )));
+                        }
+                    }
+                }
+                other => other,
+            };
+            let status = client.set_ambient(true, monitor)?;
+            // The setting is on first, so the service's ExecCondition passes.
+            helper::start().map_err(ClientError::Daemon)?;
+            print_status(&status, false);
+        }
+        Some(AmbientAction::Off) => {
+            let status = client.set_ambient(false, None)?;
+            // The helper exits by itself; this only catches a stuck one.
+            let _ = helper::stop();
+            print_status(&status, false);
+        }
+        Some(AmbientAction::Monitors) => {
+            let ambient = client.status()?.ambient;
+            if ambient.monitors.is_empty() {
+                println!("No monitors known yet: the helper reports them once ambient mode is on.");
+            }
+            let followed = ambient.settings.resolve(&ambient.monitors).map(|m| m.name.clone());
+            for monitor in &ambient.monitors {
+                let marker = if Some(&monitor.name) == followed.as_ref() { "●" } else { " " };
+                println!("{marker} {:<10} {}", monitor.name, monitor.label());
+            }
+        }
+        Some(AmbientAction::IsEnabled) => unreachable!("handled before connecting"),
     }
     Ok(())
 }
@@ -213,19 +310,43 @@ fn print_status(status: &Status, json: bool) {
     }
     let state = &status.state;
     let lighting = &state.lighting;
-    let color = match lighting.color.name() {
-        Some(name) => format!("{}{} ({name})", swatch(lighting.color), lighting.color),
-        None => format!("{}{}", swatch(lighting.color), lighting.color),
+    let describe = |color: Rgb| match color.name() {
+        Some(name) => format!("{}{color} ({name})", swatch(color)),
+        None => format!("{}{color}", swatch(color)),
     };
     let unused = |used: bool| if used { "" } else { "  (unused by this effect)" };
     println!("{}", bold(&status.model));
-    println!("  effect      {}", lighting.effect.label());
-    println!("  color       {color}{}", unused(lighting.effect.uses_color()));
-    println!(
-        "  speed       {}{}",
-        lighting.speed.label(),
-        unused(lighting.effect.uses_speed())
-    );
+    let ambient = &status.ambient;
+    if ambient.settings.enabled {
+        let following = match ambient.settings.resolve(&ambient.monitors) {
+            Some(monitor) => format!("following {} ({})", monitor.label(), monitor.name),
+            None => "following the screen".to_owned(),
+        };
+        println!("  effect      Ambient, {following}");
+        match (ambient.helper_running, ambient.color) {
+            (true, _) if state.brightness == Brightness::Off => {
+                println!("  color       paused while the backlight is off")
+            }
+            (true, Some(color)) => println!("  color       {}  (from the screen)", describe(color)),
+            (true, None) => println!("  color       waiting for the first capture"),
+            (false, _) => println!(
+                "  color       the ambient helper isn't running; check `systemctl --user status {}`",
+                helper::UNIT
+            ),
+        }
+    } else {
+        println!("  effect      {}", lighting.effect.label());
+        println!(
+            "  color       {}{}",
+            describe(lighting.color),
+            unused(lighting.effect.uses_color())
+        );
+        println!(
+            "  speed       {}{}",
+            lighting.speed.label(),
+            unused(lighting.effect.uses_speed())
+        );
+    }
     println!(
         "  brightness  {} {}",
         meter(state.brightness),

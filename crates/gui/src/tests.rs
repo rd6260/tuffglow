@@ -2,19 +2,20 @@
 //! daemon replaced by channels.
 
 use crate::app::Tuffglow;
-use crate::ipc::{Commands, Event};
+use crate::ipc::{Commands, Event, Job};
 use gpui::{
     Bounds, Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point, px,
     size,
 };
 use std::sync::mpsc;
-use tuffglow_core::protocol::{Request, Status};
-use tuffglow_core::{Brightness, Effect, Lighting, PowerStates, Rgb, Speed, State};
+use std::time::{Duration, Instant};
+use tuffglow_core::protocol::{AmbientStatus, Request, Status};
+use tuffglow_core::{Ambient, Brightness, Effect, Lighting, Monitor, PowerStates, Rgb, Speed, State};
 
 struct Harness<'a> {
     view: Entity<Tuffglow>,
     cx: &'a mut VisualTestContext,
-    requests: mpsc::Receiver<Request>,
+    jobs: mpsc::Receiver<Job>,
     events: async_channel::Sender<Event>,
 }
 
@@ -28,6 +29,30 @@ fn status(lighting: Lighting, power_control: bool) -> Status {
             brightness: Brightness::High,
             power: PowerStates::default(),
         },
+        ambient: AmbientStatus::default(),
+    }
+}
+
+fn monitor(name: &str, model: &str) -> Monitor {
+    Monitor {
+        name: name.into(),
+        model: model.into(),
+    }
+}
+
+/// Ambient mode on, with the helper running and reporting `monitors`.
+fn ambient_status(monitors: Vec<Monitor>, follow: Option<&str>) -> Status {
+    Status {
+        ambient: AmbientStatus {
+            settings: Ambient {
+                enabled: true,
+                monitor: follow.map(Into::into),
+            },
+            monitors,
+            helper_running: true,
+            color: Some(Rgb::new(0, 200, 255)),
+        },
+        ..status(RED_STATIC, true)
     }
 }
 
@@ -38,16 +63,16 @@ const RED_STATIC: Lighting = Lighting {
 };
 
 fn start(cx: &mut TestAppContext, power_control: bool) -> Harness<'_> {
-    let (sender, requests) = mpsc::channel();
+    let (sender, jobs) = mpsc::channel();
     let (events, receiver) = async_channel::unbounded();
     let (view, cx) = cx.add_window_view(|window, cx| {
         Tuffglow::new(window, cx, Commands::new(sender), receiver)
     });
-    cx.simulate_resize(size(px(1000.), px(780.)));
+    cx.simulate_resize(size(px(1000.), px(800.)));
     let harness = Harness {
         view,
         cx,
-        requests,
+        jobs,
         events,
     };
     harness.send(Event::Status(status(RED_STATIC, power_control)));
@@ -72,8 +97,24 @@ impl Harness<'_> {
         self.cx.run_until_parked();
     }
 
+    /// Requests sent to the daemon since the last call (helper jobs dropped).
     fn requests(&self) -> Vec<Request> {
-        self.requests.try_iter().collect()
+        self.jobs()
+            .into_iter()
+            .filter_map(|job| match job {
+                Job::Request(request) => Some(request),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        self.jobs.try_iter().collect()
+    }
+
+    fn show(&mut self, status: Status) {
+        self.send(Event::Status(status));
+        self.cx.run_until_parked();
     }
 
     fn lighting(&mut self) -> Lighting {
@@ -323,4 +364,93 @@ fn offline_hides_the_controls(cx: &mut TestAppContext) {
     h.send(Event::Status(status(RED_STATIC, true)));
     h.cx.run_until_parked();
     assert!(h.cx.debug_bounds("saturation-value").is_some());
+}
+
+#[gpui::test]
+fn ambient_tile_turns_on_ambient_and_starts_the_helper(cx: &mut TestAppContext) {
+    let mut h = start(cx, true);
+    h.click("effect-ambient");
+    assert_eq!(
+        h.jobs(),
+        vec![
+            Job::Request(Request::SetAmbient {
+                enabled: true,
+                monitor: None
+            }),
+            Job::StartHelper,
+        ],
+        "the setting goes first, so the service's check passes"
+    );
+}
+
+#[gpui::test]
+fn monitor_picker_only_with_several_monitors(cx: &mut TestAppContext) {
+    let mut h = start(cx, true);
+    h.show(ambient_status(vec![monitor("eDP-1", "0x1521")], None));
+    assert!(h.cx.debug_bounds("monitor-0").is_none(), "one monitor: no picker");
+
+    h.show(ambient_status(
+        vec![monitor("eDP-1", "0x1521"), monitor("HDMI-A-1", "LG ULTRAGEAR")],
+        None,
+    ));
+    assert!(h.cx.debug_bounds("monitor-0").is_some());
+    h.click("monitor-1");
+    assert_eq!(
+        h.requests(),
+        vec![Request::SetAmbient {
+            enabled: true,
+            monitor: Some("HDMI-A-1".into())
+        }]
+    );
+
+    // Unplugged again: the picker goes away.
+    h.show(ambient_status(vec![monitor("eDP-1", "0x1521")], Some("HDMI-A-1")));
+    assert!(h.cx.debug_bounds("monitor-0").is_none());
+}
+
+#[gpui::test]
+fn choosing_an_effect_leaves_ambient_mode(cx: &mut TestAppContext) {
+    let mut h = start(cx, true);
+    h.show(ambient_status(vec![monitor("eDP-1", "")], None));
+    // Static is the saved effect; choosing it still ends ambient mode.
+    h.click("effect-static");
+    assert_eq!(
+        h.jobs(),
+        vec![
+            Job::Request(Request::SetLighting {
+                lighting: RED_STATIC,
+                preview: false
+            }),
+            Job::StopHelper,
+        ]
+    );
+    assert!(!h.view.read_with(h.cx, |view, _| view.ambient.enabled));
+}
+
+#[gpui::test]
+fn color_and_speed_are_locked_in_ambient_mode(cx: &mut TestAppContext) {
+    let mut h = start(cx, true);
+    h.show(ambient_status(vec![monitor("eDP-1", "")], None));
+    h.click("swatch-cyan");
+    h.click("hex");
+    h.cx.simulate_keystrokes("0 0 f f 0 0 enter");
+    h.cx.run_until_parked();
+    assert_eq!(h.requests(), vec![]);
+    assert!(h.cx.debug_bounds("speed-0").is_none(), "speed is replaced by ambient options");
+}
+
+#[gpui::test]
+fn a_missing_helper_can_be_restarted(cx: &mut TestAppContext) {
+    let mut h = start(cx, true);
+    let mut status = ambient_status(vec![], None);
+    status.ambient.helper_running = false;
+    h.show(status);
+    // Past the time the helper gets to start.
+    h.view.update(h.cx, |view, cx| {
+        view.ambient_since = Some(Instant::now() - Duration::from_secs(10));
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    h.click("start-helper");
+    assert_eq!(h.jobs(), vec![Job::StartHelper]);
 }

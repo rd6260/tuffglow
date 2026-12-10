@@ -5,7 +5,7 @@
 //! [`Message::Status`] right away and another one every time the state changes,
 //! until the client disconnects.
 
-use crate::{Brightness, Lighting, PowerStates, State};
+use crate::{Ambient, Brightness, Lighting, Monitor, PowerStates, Rgb, State};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Read};
 use std::path::PathBuf;
@@ -33,8 +33,23 @@ pub enum Request {
     },
     SetBrightness { brightness: Brightness },
     SetPower { power: PowerStates },
+    /// Turn ambient mode on or off. `monitor` picks the monitor to follow;
+    /// leaving it out keeps the current choice. Any `set_lighting` also turns
+    /// ambient mode off.
+    SetAmbient {
+        enabled: bool,
+        #[serde(default)]
+        monitor: Option<String>,
+    },
     /// Turn this connection into a stream of status updates.
     Subscribe,
+    /// Sent by the ambient helper to register itself, and again whenever the
+    /// monitors change. The helper counts as running until this connection
+    /// closes.
+    AmbientHelper { monitors: Vec<Monitor> },
+    /// A color from the ambient helper. Applied without saving, and only
+    /// while ambient mode is on.
+    AmbientColor { color: Rgb },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +68,20 @@ pub struct Status {
     /// Whether the daemon can change the power states (it needs root).
     pub power_control: bool,
     pub state: State,
+    #[serde(default)]
+    pub ambient: AmbientStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AmbientStatus {
+    #[serde(flatten)]
+    pub settings: Ambient,
+    /// Monitors reported by the helper the last time it ran.
+    pub monitors: Vec<Monitor>,
+    /// Whether the helper is connected.
+    pub helper_running: bool,
+    /// The color the helper last applied, while ambient mode is on.
+    pub color: Option<Rgb>,
 }
 
 /// Socket paths a client tries, most specific first.

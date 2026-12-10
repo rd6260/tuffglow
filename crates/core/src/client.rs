@@ -106,6 +106,10 @@ impl Client {
         self.request(&Request::SetPower { power })
     }
 
+    pub fn set_ambient(&mut self, enabled: bool, monitor: Option<String>) -> Result<Status, ClientError> {
+        self.request(&Request::SetAmbient { enabled, monitor })
+    }
+
     /// Turns the connection into a stream of status updates. The first item is
     /// the current status.
     pub fn subscribe(mut self) -> Result<Subscription, ClientError> {

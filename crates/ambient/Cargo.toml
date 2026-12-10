@@ -1,0 +1,11 @@
+[package]
+name = "tuffglow-ambient"
+description = "Keeps an ASUS TUF keyboard in the most prominent color on screen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tuffglow-core.workspace = true
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }

@@ -11,12 +11,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tuffglow_core::protocol::{Request, Status};
-use tuffglow_core::{Brightness, Effect, Lighting, PowerStates, Rgb, Speed};
+use tuffglow_core::{Ambient, Brightness, Effect, Lighting, Monitor, PowerStates, Rgb, Speed};
 
 /// How long remote updates are ignored for a setting after changing it here,
 /// so echoes of our own earlier requests don't make the controls jump back.
 const ECHO_WINDOW: Duration = Duration::from_millis(600);
 const TOAST_DURATION: Duration = Duration::from_secs(5);
+/// How long the helper gets to connect before the window says it isn't running.
+pub const HELPER_GRACE: Duration = Duration::from_secs(4);
 
 pub enum Connection {
     Connecting,
@@ -54,6 +56,9 @@ pub struct Tuffglow {
     /// The picker position. Kept separately from the RGB color so hue
     /// survives dragging through black or white.
     pub hsv: (f32, f32, f32),
+    pub ambient: Ambient,
+    /// When ambient mode was last turned on here, to give the helper time to start.
+    pub ambient_since: Option<Instant>,
 
     pub drag: Option<Drag>,
     pub sv_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -63,6 +68,7 @@ pub struct Tuffglow {
     lighting_echo_until: Instant,
     brightness_echo_until: Instant,
     power_echo_until: Instant,
+    ambient_echo_until: Instant,
 
     pub started: Instant,
     pub preferences: Preferences,
@@ -102,6 +108,8 @@ impl Tuffglow {
             brightness: Brightness::default(),
             power: PowerStates::default(),
             hsv: lighting.color.to_hsv(),
+            ambient: Ambient::default(),
+            ambient_since: None,
             drag: None,
             sv_bounds: Rc::default(),
             hue_bounds: Rc::default(),
@@ -114,6 +122,7 @@ impl Tuffglow {
             lighting_echo_until: now,
             brightness_echo_until: now,
             power_echo_until: now,
+            ambient_echo_until: now,
             started: now,
             preferences: Preferences::load(),
             toast: None,
@@ -131,6 +140,23 @@ impl Tuffglow {
         self.status.as_ref().is_some_and(|status| status.power_control)
     }
 
+    /// Whether the color controls apply to what the keyboard shows.
+    pub fn color_enabled(&self) -> bool {
+        !self.ambient.enabled && self.lighting.effect.uses_color()
+    }
+
+    pub fn speed_enabled(&self) -> bool {
+        !self.ambient.enabled && self.lighting.effect.uses_speed()
+    }
+
+    /// Monitors the helper reported, if any.
+    pub fn monitors(&self) -> &[Monitor] {
+        self.status
+            .as_ref()
+            .map(|status| status.ambient.monitors.as_slice())
+            .unwrap_or_default()
+    }
+
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Status(status) => {
@@ -146,6 +172,13 @@ impl Tuffglow {
                 if now >= self.power_echo_until {
                     self.power = state.power;
                 }
+                if now >= self.ambient_echo_until {
+                    if status.ambient.settings.enabled && !self.ambient.enabled {
+                        // Turned on elsewhere: the helper is starting.
+                        self.helper_starting(cx);
+                    }
+                    self.ambient = status.ambient.settings.clone();
+                }
                 self.status = Some(status);
                 self.connection = Connection::Connected;
             }
@@ -157,9 +190,11 @@ impl Tuffglow {
                 // Go back to what the daemon last confirmed.
                 if let Some(status) = &self.status {
                     let state = status.state;
+                    let ambient = status.ambient.settings.clone();
                     self.show_lighting(state.lighting);
                     self.brightness = state.brightness;
                     self.power = state.power;
+                    self.ambient = ambient;
                 }
                 self.show_toast(message, cx);
             }
@@ -204,6 +239,52 @@ impl Tuffglow {
         self.lighting = lighting;
         self.lighting_echo_until = Instant::now() + ECHO_WINDOW;
         self.commands.send(Request::SetLighting { lighting, preview });
+        if self.ambient.enabled {
+            // The daemon ends ambient mode for any lighting change.
+            self.ambient.enabled = false;
+            self.ambient_echo_until = Instant::now() + ECHO_WINDOW;
+            self.commands.stop_helper();
+        }
+        cx.notify();
+    }
+
+    pub fn start_ambient(&mut self, cx: &mut Context<Self>) {
+        self.ambient.enabled = true;
+        self.helper_starting(cx);
+        self.ambient_echo_until = Instant::now() + ECHO_WINDOW;
+        self.commands.send(Request::SetAmbient {
+            enabled: true,
+            monitor: self.ambient.monitor.clone(),
+        });
+        self.commands.start_helper();
+        cx.notify();
+    }
+
+    /// Starts the helper again, e.g. after it failed.
+    pub fn restart_helper(&mut self, cx: &mut Context<Self>) {
+        self.helper_starting(cx);
+        self.commands.start_helper();
+        cx.notify();
+    }
+
+    /// Gives the helper time to connect, then redraws so a helper that never
+    /// came up is reported.
+    fn helper_starting(&mut self, cx: &mut Context<Self>) {
+        self.ambient_since = Some(Instant::now());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HELPER_GRACE).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    pub fn follow_monitor(&mut self, name: String, cx: &mut Context<Self>) {
+        self.ambient.monitor = Some(name.clone());
+        self.ambient_echo_until = Instant::now() + ECHO_WINDOW;
+        self.commands.send(Request::SetAmbient {
+            enabled: self.ambient.enabled,
+            monitor: Some(name),
+        });
         cx.notify();
     }
 
@@ -269,7 +350,7 @@ impl Tuffglow {
     // the area it started in and even outside the window.
 
     pub fn start_drag(&mut self, drag: Drag, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if !self.lighting.effect.uses_color() {
+        if !self.color_enabled() {
             return;
         }
         self.drag = Some(drag);
@@ -326,7 +407,7 @@ impl Tuffglow {
     // The hex field.
 
     pub fn focus_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.lighting.effect.uses_color() {
+        if !self.color_enabled() {
             return;
         }
         window.focus(&self.hex.focus, cx);

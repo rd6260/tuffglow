@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod color;
+pub mod helper;
 pub mod protocol;
 
 use serde::{Deserialize, Serialize};
@@ -282,4 +283,78 @@ pub struct State {
     pub lighting: Lighting,
     pub brightness: Brightness,
     pub power: PowerStates,
+}
+
+/// A monitor the ambient helper can follow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Monitor {
+    /// Connector name, e.g. "eDP-1" or "HDMI-A-1". Stable across reboots.
+    pub name: String,
+    /// Model reported by the monitor, e.g. "DELL U2723QE". May be empty.
+    #[serde(default)]
+    pub model: String,
+}
+
+impl Monitor {
+    /// A short name for menus: "Built-in" for the laptop panel, otherwise
+    /// the model, or the connector if the model is unknown.
+    pub fn label(&self) -> String {
+        if self.name.starts_with("eDP") || self.name.starts_with("LVDS") {
+            "Built-in".to_owned()
+        } else if self.model.trim().is_empty() {
+            self.name.clone()
+        } else {
+            self.model.trim().to_owned()
+        }
+    }
+}
+
+/// Ambient mode: the keyboard follows the most prominent color on a monitor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Ambient {
+    pub enabled: bool,
+    /// The monitor to follow. `None`, or one that isn't connected, means the first one.
+    pub monitor: Option<String>,
+}
+
+impl Ambient {
+    /// The monitor ambient mode follows among the connected ones.
+    pub fn resolve<'a>(&self, monitors: &'a [Monitor]) -> Option<&'a Monitor> {
+        self.monitor
+            .as_deref()
+            .and_then(|name| monitors.iter().find(|m| m.name == name))
+            .or_else(|| monitors.first())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor(name: &str, model: &str) -> Monitor {
+        Monitor {
+            name: name.into(),
+            model: model.into(),
+        }
+    }
+
+    #[test]
+    fn monitor_labels() {
+        assert_eq!(monitor("eDP-1", "0x0A1C").label(), "Built-in");
+        assert_eq!(monitor("DP-1", "DELL U2723QE").label(), "DELL U2723QE");
+        assert_eq!(monitor("HDMI-A-1", " ").label(), "HDMI-A-1");
+    }
+
+    #[test]
+    fn resolves_missing_monitor_to_first() {
+        let monitors = [monitor("eDP-1", ""), monitor("HDMI-A-1", "")];
+        let ambient = |name: Option<&str>| Ambient {
+            enabled: true,
+            monitor: name.map(Into::into),
+        };
+        assert_eq!(ambient(Some("HDMI-A-1")).resolve(&monitors).unwrap().name, "HDMI-A-1");
+        assert_eq!(ambient(Some("DP-9")).resolve(&monitors).unwrap().name, "eDP-1");
+        assert_eq!(ambient(None).resolve(&monitors).unwrap().name, "eDP-1");
+        assert!(ambient(None).resolve(&[]).is_none());
+    }
 }

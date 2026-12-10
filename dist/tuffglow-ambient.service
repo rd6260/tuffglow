@@ -1,0 +1,17 @@
+[Unit]
+Description=TuffGlow ambient mode: the keyboard follows the screen
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+# Runs only while ambient mode is on. At login this check skips the service
+# when it's off, so nothing stays running. The helper exits by itself when
+# ambient mode is turned off.
+ExecCondition=/usr/local/bin/tuffglow ambient is-enabled
+ExecStart=/usr/local/bin/tuffglow-ambient
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
