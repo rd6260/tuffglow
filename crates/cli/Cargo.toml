@@ -1,0 +1,10 @@
+[package]
+name = "tuffglow"
+description = "Control the keyboard lighting of an ASUS TUF laptop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tuffglow-core.workspace = true
+serde_json.workspace = true
+clap.workspace = true

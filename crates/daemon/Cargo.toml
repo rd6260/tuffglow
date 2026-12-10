@@ -1,0 +1,12 @@
+[package]
+name = "tuffglowd"
+description = "Keyboard RGB daemon for ASUS TUF laptops"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tuffglow-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+libc = "0.2"

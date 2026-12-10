@@ -1,0 +1,31 @@
+[Unit]
+Description=TuffGlow keyboard lighting daemon for ASUS TUF laptops
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tuffglowd
+# asus-nb-wmi can appear a moment after boot; keep trying until it does.
+Restart=on-failure
+RestartSec=2
+
+RuntimeDirectory=tuffglow
+RuntimeDirectoryMode=0755
+StateDirectory=tuffglow
+
+# It only needs the LED attributes in /sys, its state file and its socket.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

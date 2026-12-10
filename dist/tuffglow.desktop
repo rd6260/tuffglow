@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TuffGlow
+GenericName=Keyboard Lighting
+Comment=Change the keyboard lighting of your ASUS TUF laptop
+Exec=tuffglow-gui
+Icon=tuffglow
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=keyboard;rgb;backlight;asus;tuf;aura;
+StartupWMClass=tuffglow
