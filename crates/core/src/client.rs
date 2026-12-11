@@ -102,6 +102,12 @@ impl Client {
         self.request(&Request::SetBrightness { brightness })
     }
 
+    /// Turns the backlight on (back to its last lit brightness) or off;
+    /// `None` toggles.
+    pub fn set_lights(&mut self, on: Option<bool>) -> Result<Status, ClientError> {
+        self.request(&Request::SetLights { on })
+    }
+
     pub fn set_power(&mut self, power: PowerStates) -> Result<Status, ClientError> {
         self.request(&Request::SetPower { power })
     }

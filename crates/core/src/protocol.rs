@@ -32,6 +32,12 @@ pub enum Request {
         preview: bool,
     },
     SetBrightness { brightness: Brightness },
+    /// Turn the backlight on at the last lit brightness, or off. Leaving `on`
+    /// out toggles.
+    SetLights {
+        #[serde(default)]
+        on: Option<bool>,
+    },
     SetPower { power: PowerStates },
     /// Turn ambient mode on or off. `monitor` picks the monitor to follow;
     /// leaving it out keeps the current choice. Any `set_lighting` also turns

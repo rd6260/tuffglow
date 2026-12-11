@@ -74,7 +74,8 @@ tuffglow effect breathing --color cyan --speed slow
 tuffglow color '#ff5500'
 tuffglow speed fast
 tuffglow brightness up                     # off | low | medium | high | up | down
-tuffglow off / tuffglow on
+tuffglow off / tuffglow on                 # on restores the previous brightness
+tuffglow toggle                            # flip between off and on
 tuffglow power --sleep off --shutdown off
 tuffglow ambient on                        # follow the screen (--monitor HDMI-A-1)
 tuffglow ambient off

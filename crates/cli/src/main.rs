@@ -17,6 +17,7 @@ use tuffglow_core::{Brightness, Effect, PowerStates, Rgb, Speed, color, helper};
                   tuffglow effect breathing --color cyan --speed slow\n  \
                   tuffglow color '#ff5500'\n  \
                   tuffglow brightness up\n  \
+                  tuffglow toggle\n  \
                   tuffglow power --sleep off\n  \
                   tuffglow ambient on --monitor HDMI-A-1"
 )]
@@ -51,8 +52,10 @@ enum Command {
     Brightness { level: BrightnessArg },
     /// Turn the lights off (same as `brightness off`)
     Off,
-    /// Turn the lights back on at full brightness
+    /// Turn the lights back on at the brightness they had before
     On,
+    /// Turn the lights off, or back on at their previous brightness
+    Toggle,
     /// Choose when the keyboard is lit; show the current choice if no flag is given
     Power {
         #[arg(long, value_name = "on|off")]
@@ -202,8 +205,9 @@ fn run(command: Command) -> Result<(), ClientError> {
             };
             print_status(&client.set_brightness(brightness)?, false);
         }
-        Command::Off => print_status(&client.set_brightness(Brightness::Off)?, false),
-        Command::On => print_status(&client.set_brightness(Brightness::High)?, false),
+        Command::Off => print_status(&client.set_lights(Some(false))?, false),
+        Command::On => print_status(&client.set_lights(Some(true))?, false),
+        Command::Toggle => print_status(&client.set_lights(None)?, false),
         Command::Power {
             boot,
             awake,

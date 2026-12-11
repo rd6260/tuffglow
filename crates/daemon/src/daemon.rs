@@ -19,13 +19,20 @@ const SUBSCRIBER_BACKLOG: usize = 64;
 /// ambient helper.
 pub type ConnectionId = u64;
 
-/// What is kept on disk. Brightness is not: the hardware reports it.
+/// What is kept on disk. The current brightness is not: the hardware reports
+/// it. Only the last lit level is, so turning the lights on can restore it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Saved {
     lighting: Lighting,
     power: PowerStates,
     #[serde(default)]
     ambient: Ambient,
+    #[serde(default = "lit_default")]
+    last_lit: Brightness,
+}
+
+fn lit_default() -> Brightness {
+    Brightness::High
 }
 
 pub struct Daemon {
@@ -38,6 +45,8 @@ pub struct Daemon {
 
 struct Inner {
     state: State,
+    /// The last brightness above Off, restored when the lights come back on.
+    last_lit: Brightness,
     ambient: AmbientStatus,
     /// The connection of the running ambient helper.
     helper: Option<ConnectionId>,
@@ -86,6 +95,7 @@ impl Daemon {
                     power: saved.power,
                     brightness: Default::default(),
                 },
+                last_lit: saved.last_lit,
                 ambient: AmbientStatus {
                     settings: saved.ambient,
                     ..AmbientStatus::default()
@@ -97,7 +107,8 @@ impl Daemon {
         let brightness = daemon.keyboard.brightness()?;
         let mut inner = daemon.lock();
         inner.state.brightness = brightness;
-        if first_start {
+        let remembered = remember_lit(&mut inner);
+        if first_start || remembered {
             daemon.save(&inner)?;
         }
         drop(inner);
@@ -122,6 +133,16 @@ impl Daemon {
             Request::SetBrightness { brightness } => {
                 self.keyboard.set_brightness(brightness)?;
                 inner.state.brightness = brightness;
+                if remember_lit(inner) {
+                    self.save(inner)?;
+                }
+                Ok(())
+            }
+            Request::SetLights { on } => {
+                let lit = inner.state.brightness != Brightness::Off;
+                let target = if on.unwrap_or(!lit) { inner.last_lit } else { Brightness::Off };
+                self.keyboard.set_brightness(target)?;
+                inner.state.brightness = target;
                 Ok(())
             }
             Request::SetPower { power } => {
@@ -215,6 +236,9 @@ impl Daemon {
                 Ok(brightness) => {
                     let _ = self.change(|inner| {
                         inner.state.brightness = brightness;
+                        if remember_lit(inner) {
+                            self.save(inner)?;
+                        }
                         Ok(())
                     });
                 }
@@ -245,6 +269,7 @@ impl Daemon {
             lighting: inner.state.lighting,
             power: inner.state.power,
             ambient: inner.ambient.settings.clone(),
+            last_lit: inner.last_lit,
         };
         if let Some(dir) = self.state_file.parent() {
             fs::create_dir_all(dir)?;
@@ -269,6 +294,17 @@ impl Daemon {
         // change is applied after the hardware accepted it.
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// Notes the current brightness as the one to restore, if it is lit. Returns
+/// whether that changed what is remembered.
+fn remember_lit(inner: &mut Inner) -> bool {
+    let brightness = inner.state.brightness;
+    let changed = brightness != Brightness::Off && brightness != inner.last_lit;
+    if changed {
+        inner.last_lit = brightness;
+    }
+    changed
 }
 
 pub mod log {
@@ -392,6 +428,23 @@ mod tests {
         let status = f.daemon.handle(OTHER, Request::SetLighting { lighting, preview: false }).unwrap();
         assert!(!status.ambient.settings.enabled);
         assert!(!f.saved().ambient.enabled);
+    }
+
+    #[test]
+    fn toggling_restores_the_last_lit_brightness() {
+        let f = Fixture::new("toggle");
+        let toggle = Request::SetLights { on: None };
+        // The fixture starts at Medium.
+        assert_eq!(f.daemon.handle(OTHER, toggle.clone()).unwrap().state.brightness, Brightness::Off);
+        assert_eq!(f.daemon.handle(OTHER, toggle.clone()).unwrap().state.brightness, Brightness::Medium);
+
+        f.daemon.handle(OTHER, Request::SetBrightness { brightness: Brightness::Low }).unwrap();
+        f.daemon.handle(OTHER, toggle.clone()).unwrap();
+        assert_eq!(f.saved().last_lit, Brightness::Low, "kept on disk");
+        let status = f.daemon.handle(OTHER, Request::SetLights { on: Some(true) }).unwrap();
+        assert_eq!(status.state.brightness, Brightness::Low);
+        let status = f.daemon.handle(OTHER, Request::SetLights { on: Some(true) }).unwrap();
+        assert_eq!(status.state.brightness, Brightness::Low, "on while lit changes nothing");
     }
 
     #[test]
